@@ -1,8 +1,15 @@
 #[cfg(not(target_os = "android"))]
 use arboard::{ClipboardData, ClipboardFormat};
-use hbb_common::{bail, log, message_proto::*, ResultType};
+#[cfg(target_os = "linux")]
+use arboard::{LinuxClipboardKind, SetExtLinux};
+use hbb_common::{bail, log, ResultType};
+use base::message_proto::*;
 use std::{
-    sync::{Arc, Mutex},
+    io::{self, Read},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -10,6 +17,17 @@ pub const CLIPBOARD_NAME: &'static str = "clipboard";
 #[cfg(feature = "unix-file-copy-paste")]
 pub const FILE_CLIPBOARD_NAME: &'static str = "file-clipboard";
 pub const CLIPBOARD_INTERVAL: u64 = 333;
+
+pub const OPTION_ALLOW_SYNC_CLIPBOARD_BETWEEN_SESSIONS: &str =
+    "allow-sync-clipboard-between-sessions";
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+pub fn is_sync_clipboard_between_sessions_enabled() -> bool {
+    hbb_common::config::option2bool(
+        OPTION_ALLOW_SYNC_CLIPBOARD_BETWEEN_SESSIONS,
+        &hbb_common::config::LocalConfig::get_option(OPTION_ALLOW_SYNC_CLIPBOARD_BETWEEN_SESSIONS),
+    )
+}
 
 // This format is used to store the flag in the clipboard.
 const RUSTDESK_CLIPBOARD_OWNER_FORMAT: &'static str = "dyn.com.rustdesk.owner";
@@ -20,8 +38,6 @@ const CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET: &'static str = "XML Spreadsheet";
 #[cfg(not(target_os = "android"))]
 lazy_static::lazy_static! {
     static ref ARBOARD_MTX: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-    // cache the clipboard msg
-    static ref LAST_MULTI_CLIPBOARDS: Arc<Mutex<MultiClipboards>> = Arc::new(Mutex::new(MultiClipboards::new()));
     // For updating in server and getting content in cm.
     // Clipboard on Linux is "server--clients" mode.
     // The clipboard content is owned by the server and passed to the clients when requested.
@@ -33,6 +49,17 @@ lazy_static::lazy_static! {
 const CLIPBOARD_GET_MAX_RETRY: usize = 3;
 #[cfg(not(target_os = "android"))]
 const CLIPBOARD_GET_RETRY_INTERVAL_DUR: Duration = Duration::from_millis(33);
+
+#[cfg(not(target_os = "android"))]
+fn valid_rgba_dimensions(width: i32, height: i32, data_len: usize) -> Option<(usize, usize)> {
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected_len = width.checked_mul(height)?.checked_mul(4)?;
+    (data_len == expected_len).then_some((width, height))
+}
 
 #[cfg(not(target_os = "android"))]
 const SUPPORTED_FORMATS: &[ClipboardFormat] = &[
@@ -54,6 +81,92 @@ pub fn check_clipboard(
     side: ClipboardSide,
     force: bool,
 ) -> Option<Message> {
+    let (msg, _) = read_clipboard_message(ctx, side, force)?;
+    Some(msg)
+}
+
+/// Apps that copy through OLE, such as WinForms `Clipboard.SetImage` and PowerShell
+/// `Set-Clipboard`, change the clipboard two or three times per copy: `OleSetClipboard` offers
+/// the formats, then `OleFlushClipboard` renders them. Reading at every change sends the copy
+/// more than once, and opening the clipboard before the app has flushed makes its copy fail
+/// ("Requested Clipboard operation did not succeed").
+///
+/// Returns the clipboard sequence number to read at, or `None` to skip this change: `last_read`
+/// already read it, or another writer took over during the wait and the notification of its change
+/// reads it. While OLE owns the clipboard, this waits until the clipboard has been closed and
+/// unchanged for `CLIPBOARD_SETTLE`, at most `MAX_WAIT`; any other owner, and a copy with files, is
+/// read at once, as before.
+#[cfg(target_os = "windows")]
+pub fn settled_clipboard_seq(last_read: u32) -> Option<u32> {
+    const CLIPBOARD_SETTLE: Duration = Duration::from_millis(200);
+    const POLL: Duration = Duration::from_millis(20);
+    const MAX_WAIT: Duration = Duration::from_secs(2);
+    use std::time::Instant;
+    use winapi::um::winuser::{
+        GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, CF_HDROP,
+    };
+    // 0 means the sequence number is not available; read every change then.
+    let mut seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && seq == last_read {
+        return None;
+    }
+    // The file clipboard sends a file copy at once. Its text, sent later, would replace the files
+    // on the peer.
+    let has_files = || unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0;
+    if has_files() {
+        return Some(seq);
+    }
+    let start = Instant::now();
+    let mut settled_from = start;
+    while is_ole_clipboard_owner() {
+        if settled_from.elapsed() >= CLIPBOARD_SETTLE || start.elapsed() >= MAX_WAIT {
+            return Some(seq);
+        }
+        std::thread::sleep(POLL);
+        let now = unsafe { GetClipboardSequenceNumber() };
+        // A number seen after a takeover, or with files on offer, belongs to a new copy.
+        if !is_ole_clipboard_owner() || has_files() {
+            break;
+        }
+        // OleFlushClipboard keeps the clipboard open while it renders, without a new number.
+        if now != seq || !unsafe { GetOpenClipboardWindow() }.is_null() {
+            seq = now;
+            settled_from = Instant::now();
+        }
+    }
+    // A new copy is read by its own notification. Otherwise the OLE owner went away, or offered
+    // files, without changing the clipboard.
+    (unsafe { GetClipboardSequenceNumber() } == seq).then_some(seq)
+}
+
+#[cfg(target_os = "windows")]
+fn is_ole_clipboard_owner() -> bool {
+    use winapi::um::winuser::{GetClassNameW, GetClipboardOwner};
+    let owner = unsafe { GetClipboardOwner() };
+    if owner.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(owner, class.as_mut_ptr(), class.len() as _) };
+    len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "CLIPBRDWNDCLASS"
+}
+
+#[cfg(target_os = "linux")]
+pub fn peek_clipboard(
+    ctx: &mut Option<ClipboardContext>,
+    side: ClipboardSide,
+    force: bool,
+) -> Option<Message> {
+    let (msg, _) = read_clipboard_message(ctx, side, force)?;
+    Some(msg)
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_clipboard_message(
+    ctx: &mut Option<ClipboardContext>,
+    side: ClipboardSide,
+    force: bool,
+) -> Option<(Message, MultiClipboards)> {
     if ctx.is_none() {
         *ctx = ClipboardContext::new().ok();
     }
@@ -64,8 +177,7 @@ pub fn check_clipboard(
                 let mut msg = Message::new();
                 let clipboards = proto::create_multi_clipboards(content);
                 msg.set_multi_clipboards(clipboards.clone());
-                *LAST_MULTI_CLIPBOARDS.lock().unwrap() = clipboards;
-                return Some(msg);
+                return Some((msg, clipboards));
             }
         }
         Err(e) => {
@@ -73,6 +185,41 @@ pub fn check_clipboard(
         }
     }
     None
+}
+
+#[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+pub fn is_file_url_set_by_rustdesk(url: &Vec<String>) -> bool {
+    if url.len() != 1 {
+        return false;
+    }
+    url.iter()
+        .next()
+        .map(|s| {
+            // `.rustdesk_<uuid>` in the per-user temporary folder, see `placeholder_dir()`.
+            s.rsplit('/')
+                .next()
+                .and_then(|name| name.strip_prefix(".rustdesk_"))
+                .map_or(false, |id| id.parse::<uuid::Uuid>().is_ok())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(test, feature = "unix-file-copy-paste", target_os = "macos"))]
+mod placeholder_url_tests {
+    use super::is_file_url_set_by_rustdesk;
+
+    #[test]
+    fn placeholder_in_user_temp_dir_is_not_synced_back() {
+        let url = format!(
+            "file:////var/folders/ab/cd/T/.rustdesk_{}",
+            uuid::Uuid::new_v4()
+        );
+        assert!(is_file_url_set_by_rustdesk(&vec![url.clone()]));
+        assert!(is_file_url_set_by_rustdesk(&vec![url[7..].to_string()]));
+        assert!(!is_file_url_set_by_rustdesk(&vec![
+            "file:///Users/me/report.pdf".to_string()
+        ]));
+    }
 }
 
 #[cfg(feature = "unix-file-copy-paste")]
@@ -99,7 +246,7 @@ pub fn check_clipboard_files(
     None
 }
 
-#[cfg(feature = "unix-file-copy-paste")]
+#[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
 pub fn update_clipboard_files(files: Vec<String>, side: ClipboardSide) {
     if !files.is_empty() {
         std::thread::spawn(move || {
@@ -110,27 +257,49 @@ pub fn update_clipboard_files(files: Vec<String>, side: ClipboardSide) {
 
 #[cfg(feature = "unix-file-copy-paste")]
 pub fn try_empty_clipboard_files(_side: ClipboardSide, _conn_id: i32) {
-    #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
-        let mut ctx = CLIPBOARD_CTX.lock().unwrap();
-        if ctx.is_none() {
-            match ClipboardContext::new() {
-                Ok(x) => {
-                    *ctx = Some(x);
-                }
-                Err(e) => {
-                    log::error!("Failed to create clipboard context: {}", e);
-                    return;
-                }
+        if let Err(e) = try_empty_clipboard_files_sync(_side, _conn_id) {
+            log::error!("Failed to empty clipboard files: {}", e);
+        }
+    });
+}
+
+#[cfg(feature = "unix-file-copy-paste")]
+pub fn try_empty_clipboard_files_sync(_side: ClipboardSide, _conn_id: i32) -> ResultType<()> {
+    let mut ctx = CLIPBOARD_CTX.lock().unwrap();
+    if ctx.is_none() {
+        match ClipboardContext::new() {
+            Ok(x) => {
+                *ctx = Some(x);
+            }
+            Err(e) => {
+                log::error!("Failed to create clipboard context: {}", e);
+                bail!("Failed to create clipboard context: {}", e);
             }
         }
-        if let Some(mut ctx) = ctx.as_mut() {
+    }
+    #[allow(unused_mut)]
+    if let Some(mut ctx) = ctx.as_mut() {
+        #[cfg(target_os = "linux")]
+        {
             use clipboard::platform::unix;
             if unix::fuse::empty_local_files(_side == ClipboardSide::Client, _conn_id) {
                 ctx.try_empty_clipboard_files(_side);
             }
         }
-    });
+        #[cfg(target_os = "macos")]
+        {
+            ctx.try_empty_clipboard_files(_side);
+            // No need to make sure the context is enabled.
+            clipboard::ContextSend::proc(|context| -> ResultType<()> {
+                if !context.empty_clipboard(_conn_id)? {
+                    bail!("Failed to empty clipboard files for conn_id {}", _conn_id);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -164,9 +333,119 @@ pub fn check_clipboard_cm() -> ResultType<MultiClipboards> {
     }
 }
 
+struct ClipboardReservation<'a> {
+    available: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl Drop for ClipboardReservation<'_> {
+    fn drop(&mut self) {
+        self.available.fetch_add(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn decompressed_size(content: &[u8], limit: usize) -> ResultType<usize> {
+    use zstd::zstd_safe::{find_frame_compressed_size, get_frame_content_size};
+
+    // RustDesk sends one sized frame. A header only describes the first frame.
+    let size = match get_frame_content_size(content) {
+        Ok(Some(size)) if find_frame_compressed_size(content) == Ok(content.len()) => size,
+        _ => {
+            // Count unsized or concatenated frames without growing an output buffer.
+            // Cap the decoder's own history at 8 MiB (RustDesk level 3 uses up to 2 MiB).
+            let mut decoder = zstd::Decoder::with_buffer(content)?;
+            decoder.window_log_max(23)?;
+            io::copy(&mut decoder.take(limit as u64 + 1), &mut io::sink())?
+        }
+    };
+    Ok(usize::try_from(size)?)
+}
+
+fn decode_clipboards(
+    clipboards: Vec<Clipboard>,
+    message_limit: usize,
+    available: &AtomicUsize,
+) -> ResultType<(Vec<Clipboard>, ClipboardReservation<'_>)> {
+    const MAX_DECOMPRESSED_ENTRY: usize = 256 * 1024 * 1024;
+    let mut sizes = Vec::new();
+    sizes.try_reserve_exact(clipboards.len())?;
+    let mut total = 0;
+    for cb in &clipboards {
+        let limit = message_limit - total;
+        let size = if cb.compress {
+            match decompressed_size(&cb.content, MAX_DECOMPRESSED_ENTRY) {
+                Ok(size) if size <= MAX_DECOMPRESSED_ENTRY => size,
+                // Keep other formats, such as the PNG fallback for oversized RGBA.
+                _ => 0,
+            }
+        } else {
+            cb.content.len()
+        };
+        if size > limit {
+            bail!("clipboard entry exceeds the remaining {limit} bytes");
+        }
+        total += size;
+        sizes.push(size);
+    }
+    if available
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_sub(total)
+        })
+        .is_err()
+    {
+        bail!("too much clipboard data in flight");
+    }
+    let reservation = ClipboardReservation {
+        available,
+        bytes: total,
+    };
+    let mut decoded = clipboards;
+    for (cb, size) in decoded.iter_mut().zip(sizes) {
+        if cb.compress {
+            let mut data = Vec::new();
+            data.try_reserve_exact(size)?;
+            cb.content = if size > 0
+                && zstd::bulk::Decompressor::new()
+                    .and_then(|mut d| d.decompress_to_buffer(&cb.content, &mut data))
+                    .is_ok_and(|n| n == size)
+            {
+                data.into()
+            } else {
+                Default::default()
+            };
+            cb.compress = false;
+        }
+    }
+    Ok((decoded, reservation))
+}
+
+fn decode_received_clipboards(
+    clipboards: Vec<Clipboard>,
+) -> Option<(Vec<Clipboard>, ClipboardReservation<'static>)> {
+    // A copy can carry 256 MiB of RGBA and a similarly sized PNG, plus other formats.
+    const MESSAGE_LIMIT: usize = 544 * 1024 * 1024;
+    // Leave room for two concurrent 8K copies with both image formats.
+    static AVAILABLE: AtomicUsize = AtomicUsize::new(576 * 1024 * 1024);
+    match decode_clipboards(clipboards, MESSAGE_LIMIT, &AVAILABLE) {
+        Ok(decoded) => Some(decoded),
+        Err(err) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                warn,
+                "Dropping clipboard message: {err}"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn update_clipboard_(multi_clipboards: Vec<Clipboard>, side: ClipboardSide) {
-    let to_update_data = proto::from_multi_clipbards(multi_clipboards);
+    let Some((multi_clipboards, _reservation)) = decode_received_clipboards(multi_clipboards)
+    else {
+        return;
+    };
+    let to_update_data = proto::from_multi_clipboards(multi_clipboards);
     if to_update_data.is_empty() {
         return;
     }
@@ -188,16 +467,66 @@ fn do_update_clipboard_(mut to_update_data: Vec<ClipboardData>, side: ClipboardS
         }
     }
     if let Some(ctx) = ctx.as_mut() {
-        to_update_data.push(ClipboardData::Special((
-            RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
-            side.get_owner_data(),
-        )));
+        #[cfg(target_os = "linux")]
+        keep_first_image(&mut to_update_data);
+        to_update_data = append_owner_marker(to_update_data, side);
         if let Err(e) = ctx.set(&to_update_data) {
             log::debug!("Failed to set clipboard: {}", e);
         } else {
             log::debug!("{} updated on {}", CLIPBOARD_NAME, side);
         }
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn append_owner_marker(mut data: Vec<ClipboardData>, side: ClipboardSide) -> Vec<ClipboardData> {
+    let marker = ClipboardData::Special((
+        RUSTDESK_CLIPBOARD_OWNER_FORMAT.to_owned(),
+        side.get_owner_data(),
+    ));
+    // The Windows setter stops at the first format it fails to write, so a marker placed
+    // last can be skipped, leaving content RustDesk no longer recognizes as its own.
+    #[cfg(target_os = "windows")]
+    data.insert(0, marker);
+    #[cfg(not(target_os = "windows"))]
+    data.push(marker);
+    data
+}
+
+// A peer sends a copied image as both RGBA and PNG. arboard on Linux turns each into an
+// `image/png` entry and serves only the first. X11 lists that target twice, so apps may paste
+// the image twice. Dropping the later entry leaves every byte an app can read unchanged.
+//
+// Windows needs no filter: a format exists once on its clipboard, so the PNG only replaces the
+// `image/png` written from the RGBA, and the RGBA still provides the CF_DIBV5 that many apps
+// read alone. macOS needs none either: arboard writes an RGBA and a complete PNG of the same
+// size into one pasteboard item, so apps paste the image once.
+#[cfg(target_os = "linux")]
+fn keep_first_image(data: &mut Vec<ClipboardData>) {
+    let mut seen = false;
+    data.retain(|c| {
+        let image = matches!(
+            c,
+            ClipboardData::Image(arboard::ImageData::Rgba(_) | arboard::ImageData::Png(_))
+        );
+        let keep = !(image && seen);
+        seen |= image;
+        keep
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_text_clipboard_with_owner_sync(text: &str, side: ClipboardSide) -> ResultType<()> {
+    let mut ctx = CLIPBOARD_CTX.lock().unwrap();
+    if ctx.is_none() {
+        *ctx = Some(ClipboardContext::new()?);
+    }
+    let clipboard_ctx = match ctx.as_mut() {
+        Some(ctx) => ctx,
+        None => bail!("Failed to create clipboard context"),
+    };
+    let data = append_owner_marker(vec![ClipboardData::Text(text.to_owned())], side);
+    clipboard_ctx.set_with_owner_marker_for_linux(&data)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -226,7 +555,7 @@ impl ClipboardContext {
             let mut i = 1;
             loop {
                 // Try 5 times to create clipboard
-                // Arboard::new() connect to X server or Wayland compositor, which shoud be ok at most time
+                // Arboard::new() connect to X server or Wayland compositor, which should be OK most times
                 // But sometimes, the connection may fail, so we retry here.
                 match arboard::Clipboard::new() {
                     Ok(x) => {
@@ -283,7 +612,7 @@ impl ClipboardContext {
 
     pub fn get(&mut self, side: ClipboardSide, force: bool) -> ResultType<Vec<ClipboardData>> {
         let data = self.get_formats_filter(SUPPORTED_FORMATS, side, force)?;
-        // We have a seperate service named `file-clipboard` to handle file copy-paste.
+        // We have a separate service named `file-clipboard` to handle file copy-paste.
         // We need to read the file urls because file copy may set the other clipboard formats such as text.
         #[cfg(feature = "unix-file-copy-paste")]
         {
@@ -351,49 +680,75 @@ impl ClipboardContext {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_with_owner_marker_for_linux(&mut self, data: &[ClipboardData]) -> ResultType<()> {
+        let _lock = ARBOARD_MTX.lock().unwrap();
+        self.inner
+            .set()
+            .clipboard(LinuxClipboardKind::Clipboard)
+            .formats(data)?;
+        if let Err(e) = self
+            .inner
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .formats(data)
+        {
+            log::warn!("Failed to set PRIMARY clipboard with owner marker: {}", e);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "unix-file-copy-paste", target_os = "macos"))]
+    fn get_file_urls_set_by_rustdesk(
+        data: Vec<ClipboardData>,
+        _side: ClipboardSide,
+    ) -> Vec<String> {
+        for item in data.into_iter() {
+            if let ClipboardData::FileUrl(urls) = item {
+                if is_file_url_set_by_rustdesk(&urls) {
+                    return urls;
+                }
+            }
+        }
+        vec![]
+    }
+
+    #[cfg(all(feature = "unix-file-copy-paste", target_os = "linux"))]
+    fn get_file_urls_set_by_rustdesk(data: Vec<ClipboardData>, side: ClipboardSide) -> Vec<String> {
+        let exclude_path =
+            clipboard::platform::unix::fuse::get_exclude_paths(side == ClipboardSide::Client);
+        data.into_iter()
+            .filter_map(|c| match c {
+                ClipboardData::FileUrl(urls) => Some(
+                    urls.into_iter()
+                        .filter(|s| s.starts_with(&*exclude_path))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+    }
+
     #[cfg(feature = "unix-file-copy-paste")]
     fn try_empty_clipboard_files(&mut self, side: ClipboardSide) {
         let _lock = ARBOARD_MTX.lock().unwrap();
         if let Ok(data) = self.get_formats(&[ClipboardFormat::FileUrl]) {
-            #[cfg(target_os = "linux")]
-            let exclude_path =
-                clipboard::platform::unix::fuse::get_exclude_paths(side == ClipboardSide::Client);
-            #[cfg(target_os = "macos")]
-            let exclude_path: Arc<String> = Default::default();
-            let urls = data
-                .into_iter()
-                .filter_map(|c| match c {
-                    ClipboardData::FileUrl(urls) => Some(
-                        urls.into_iter()
-                            .filter(|s| s.starts_with(&*exclude_path))
-                            .collect::<Vec<_>>(),
-                    ),
-                    _ => None,
-                })
-                .flatten()
-                .collect::<Vec<_>>();
+            let urls = Self::get_file_urls_set_by_rustdesk(data, side);
             if !urls.is_empty() {
                 // FIXME:
                 // The host-side clear file clipboard `let _ = self.inner.clear();`,
                 // does not work on KDE Plasma for the installed version.
 
-                // Don't use `hbb_common::platform::linux::is_kde()` here.
+                // Don't use `base::platform::linux::is_kde()` here.
                 // It's not correct in the server process.
                 #[cfg(target_os = "linux")]
-                let is_kde_x11 = {
-                    let is_kde = std::process::Command::new("sh")
-                        .arg("-c")
-                        .arg("ps -e | grep -E kded[0-9]+ | grep -v grep")
-                        .stdout(std::process::Stdio::piped())
-                        .output()
-                        .map(|o| !o.stdout.is_empty())
-                        .unwrap_or(false);
-                    is_kde && crate::platform::linux::is_x11()
-                };
+                let is_kde_x11 = base::platform::linux::is_kde_session()
+                    && crate::platform::linux::is_x11();
                 #[cfg(target_os = "macos")]
                 let is_kde_x11 = false;
                 let clear_holder_text = if is_kde_x11 {
-                    "RustDesk placeholder to clear the file clipbard"
+                    "RustDesk placeholder to clear the file clipboard"
                 } else {
                     ""
                 }
@@ -417,7 +772,7 @@ pub fn is_support_multi_clipboard(peer_version: &str, peer_platform: &str) -> bo
     if get_version_number(peer_version) < get_version_number("1.3.0") {
         return false;
     }
-    if ["", &whoami::Platform::Ios.to_string()].contains(&peer_platform) {
+    if ["", &hbb_common::whoami::Platform::Ios.to_string()].contains(&peer_platform) {
         return false;
     }
     if "Android" == peer_platform && get_version_number(peer_version) < get_version_number("1.3.3")
@@ -433,25 +788,32 @@ pub fn get_current_clipboard_msg(
     peer_platform: &str,
     side: ClipboardSide,
 ) -> Option<Message> {
-    let mut multi_clipboards = LAST_MULTI_CLIPBOARDS.lock().unwrap();
-    if multi_clipboards.clipboards.is_empty() {
-        let mut ctx = ClipboardContext::new().ok()?;
-        *multi_clipboards = proto::create_multi_clipboards(ctx.get(side, true).ok()?);
+    // Clipboard changes can be skipped while synchronization is disabled.
+    #[cfg(target_os = "linux")]
+    if !clipboard_listener::is_ready() {
+        log::error!("Cannot read initial clipboard before the listener is ready");
+        return None;
     }
+    let ctx = match ClipboardContext::new() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            log::error!("Failed to create clipboard context for initial sync: {}", err);
+            return None;
+        }
+    };
+    let (msg, multi_clipboards) = read_clipboard_message(&mut Some(ctx), side, true)?;
     if multi_clipboards.clipboards.is_empty() {
         return None;
     }
 
     if is_support_multi_clipboard(peer_version, peer_platform) {
-        let mut msg = Message::new();
-        msg.set_multi_clipboards(multi_clipboards.clone());
         Some(msg)
     } else {
         // Find the first text clipboard and send it.
         multi_clipboards
             .clipboards
             .iter()
-            .find(|c| c.format.enum_value() == Ok(hbb_common::message_proto::ClipboardFormat::Text))
+            .find(|c| c.format.enum_value() == Ok(base::message_proto::ClipboardFormat::Text))
             .map(|c| {
                 let mut msg = Message::new();
                 msg.set_clipboard(c.clone());
@@ -499,8 +861,8 @@ mod proto {
     use arboard::ClipboardData;
     use hbb_common::{
         compress::{compress as compress_func, decompress},
-        message_proto::{Clipboard, ClipboardFormat, Message, MultiClipboards},
     };
+    use base::message_proto::{Clipboard, ClipboardFormat, Message, MultiClipboards};
 
     fn plain_to_proto(s: String, format: ClipboardFormat) -> Clipboard {
         let compressed = compress_func(s.as_bytes());
@@ -568,7 +930,7 @@ mod proto {
         let content = if compress {
             compressed
         } else {
-            s.bytes().collect::<Vec<u8>>()
+            d
         };
         Clipboard {
             compress,
@@ -614,18 +976,24 @@ mod proto {
             Ok(ClipboardFormat::Text) => String::from_utf8(data).ok().map(ClipboardData::Text),
             Ok(ClipboardFormat::Rtf) => String::from_utf8(data).ok().map(ClipboardData::Rtf),
             Ok(ClipboardFormat::Html) => String::from_utf8(data).ok().map(ClipboardData::Html),
-            Ok(ClipboardFormat::ImageRgba) => Some(ClipboardData::Image(arboard::ImageData::rgba(
-                clipboard.width as _,
-                clipboard.height as _,
-                data.into(),
-            ))),
+            Ok(ClipboardFormat::ImageRgba) => {
+                let (width, height) =
+                    super::valid_rgba_dimensions(clipboard.width, clipboard.height, data.len())?;
+                Some(ClipboardData::Image(arboard::ImageData::rgba(
+                    width,
+                    height,
+                    data.into(),
+                )))
+            }
             Ok(ClipboardFormat::ImagePng) => {
                 Some(ClipboardData::Image(arboard::ImageData::png(data.into())))
             }
             Ok(ClipboardFormat::ImageSvg) => Some(ClipboardData::Image(arboard::ImageData::svg(
-                std::str::from_utf8(&data).unwrap_or_default(),
+                String::from_utf8(data).unwrap_or_default(),
             ))),
-            Ok(ClipboardFormat::Special) => {
+            Ok(ClipboardFormat::Special)
+                if clipboard.special_name == super::CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET =>
+            {
                 Some(ClipboardData::Special((clipboard.special_name, data)))
             }
             _ => None,
@@ -633,7 +1001,7 @@ mod proto {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn from_multi_clipbards(multi_clipboards: Vec<Clipboard>) -> Vec<ClipboardData> {
+    pub fn from_multi_clipboards(multi_clipboards: Vec<Clipboard>) -> Vec<ClipboardData> {
         multi_clipboards
             .into_iter()
             .filter_map(from_clipboard)
@@ -660,6 +1028,138 @@ mod proto {
                 msg
             })
     }
+
+    #[cfg(all(test, not(target_os = "android")))]
+    mod tests {
+        use super::super::CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET;
+        use super::{from_clipboard, special_to_proto};
+        use arboard::ClipboardData;
+
+        #[test]
+        fn preserves_uncompressed_special_clipboard_data() {
+            let data = vec![0x01, 0x02, 0x03];
+            let name = CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET.to_owned();
+
+            let clipboard = special_to_proto(data.clone(), name.clone());
+
+            assert!(!clipboard.compress);
+            assert_eq!(clipboard.content.as_ref(), data.as_slice());
+            assert_eq!(clipboard.special_name, name);
+            assert!(matches!(
+                from_clipboard(clipboard),
+                Some(ClipboardData::Special((restored_name, restored_data)))
+                    if restored_name == name && restored_data == data
+            ));
+        }
+
+        #[test]
+        fn drops_unknown_special_formats() {
+            let clipboard = special_to_proto(vec![0x01, 0x02, 0x03], "custom-format".to_owned());
+            assert!(from_clipboard(clipboard).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::{decode_clipboards, AtomicUsize, Clipboard};
+
+    fn compressed(text: &[u8]) -> Clipboard {
+        Clipboard {
+            compress: true,
+            content: hbb_common::compress::compress(text).into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counts_compressed_and_plain_entries_together() {
+        let available = AtomicUsize::new(68);
+        let clips = vec![
+            compressed(&[b'x'; 64]),
+            Clipboard {
+                content: b"text".as_slice().into(),
+                ..Default::default()
+            },
+        ];
+        assert!(decode_clipboards(clips.clone(), 67, &available).is_err());
+        let (decoded, _reservation) = decode_clipboards(clips, 68, &available).unwrap();
+        assert_eq!(&decoded[0].content[..], &[b'x'; 64]);
+        assert_eq!(&decoded[1].content[..], b"text");
+    }
+
+    #[test]
+    fn rejects_overlapping_messages_until_the_first_is_dropped() {
+        let available = AtomicUsize::new(100);
+        let decode = || decode_clipboards(vec![compressed(&[b'x'; 64])], 64, &available);
+        let first = decode().unwrap();
+        assert!(decode().is_err());
+        drop(first);
+        assert!(decode().is_ok());
+    }
+
+    #[test]
+    fn counts_all_frames_in_a_stream() {
+        let available = AtomicUsize::new(6);
+        let mut clip = compressed(b"abc");
+        let mut frames = clip.content.to_vec();
+        frames.extend(zstd::encode_all(&b"def"[..], 0).unwrap());
+        clip.content = frames.into();
+        assert!(decode_clipboards(vec![clip.clone()], 5, &available).is_err());
+        let (decoded, _reservation) = decode_clipboards(vec![clip], 6, &available).unwrap();
+        assert_eq!(&decoded[0].content[..], b"abcdef");
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod rgba_tests {
+    use super::valid_rgba_dimensions;
+
+    #[test]
+    fn validates_dimensions_against_content_length() {
+        assert_eq!(valid_rgba_dimensions(1, 1, 4), Some((1, 1)));
+        assert_eq!(valid_rgba_dimensions(1, 1, 3), None);
+        assert_eq!(valid_rgba_dimensions(-1, 1, 4), None);
+        assert_eq!(valid_rgba_dimensions(0, 1, 0), None);
+        assert_eq!(valid_rgba_dimensions(i32::MAX, i32::MAX, 4), None);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(valid_rgba_dimensions(i32::MAX, 2, 0), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod image_tests {
+    use super::{keep_first_image, ClipboardData};
+    use arboard::ImageData;
+
+    fn rgba() -> ClipboardData {
+        ClipboardData::Image(ImageData::rgba(1, 1, vec![0; 4].into()))
+    }
+
+    fn png() -> ClipboardData {
+        ClipboardData::Image(ImageData::png(b"\x89PNG".to_vec().into()))
+    }
+
+    fn kinds(data: &[ClipboardData]) -> Vec<&'static str> {
+        data.iter()
+            .map(|c| match c {
+                ClipboardData::Image(ImageData::Rgba(_)) => "rgba",
+                ClipboardData::Image(ImageData::Png(_)) => "png",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn offers_first_image_when_peer_sends_rgba_and_png() {
+        let mut data = vec![ClipboardData::Text("a".to_owned()), rgba(), png()];
+        keep_first_image(&mut data);
+        assert_eq!(kinds(&data), ["other", "rgba"]);
+
+        let mut data = vec![png()];
+        keep_first_image(&mut data);
+        assert_eq!(kinds(&data), ["png"]);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -674,7 +1174,13 @@ pub fn handle_msg_clipboard(mut cb: Clipboard) {
         ..Default::default()
     };
     if let Ok(bytes) = multi_clips.write_to_bytes() {
-        let _ = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes);
+        if let Err(err) = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes) {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                warn,
+                "Failed to update the Android clipboard: {err}"
+            );
+        }
     }
 }
 
@@ -682,14 +1188,21 @@ pub fn handle_msg_clipboard(mut cb: Clipboard) {
 pub fn handle_msg_multi_clipboards(mut mcb: MultiClipboards) {
     use hbb_common::protobuf::Message;
 
-    for cb in mcb.clipboards.iter_mut() {
-        if cb.compress {
-            cb.content = bytes::Bytes::from(hbb_common::compress::decompress(&cb.content));
+    let Some((clipboards, _reservation)) = decode_received_clipboards(mcb.clipboards) else {
+        return;
+    };
+    mcb.clipboards = clipboards;
+    if let Ok(bytes) = mcb.write_to_bytes() {
+        if let Err(err) = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes) {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                warn,
+                "Failed to update the Android clipboard: {err}"
+            );
         }
     }
-    if let Ok(bytes) = mcb.write_to_bytes() {
-        let _ = scrap::android::ffi::call_clipboard_manager_update_clipboard(&bytes);
-    }
+    // A parameter outlives the locals, so free the decoded entries before the reservation.
+    drop(mcb);
 }
 
 #[cfg(target_os = "android")]
@@ -709,15 +1222,18 @@ pub fn get_clipboards_msg(client: bool) -> Option<Message> {
 }
 
 // We need this mod to notify multiple subscribers when the clipboard changes.
-// Because only one clipboard master(listener) can tigger the clipboard change event multiple listeners are created on Linux(x11).
+// Because only one clipboard master(listener) can trigger the clipboard change event multiple listeners are created on Linux(x11).
 // https://github.com/rustdesk-org/clipboard-master/blob/4fb62e5b62fb6350d82b571ec7ba94b3cd466695/src/master/x11.rs#L226
 #[cfg(not(target_os = "android"))]
 pub mod clipboard_listener {
     use clipboard_master::{CallbackResult, ClipboardHandler, Master, Shutdown};
+    #[cfg(target_os = "linux")]
+    use hbb_common::tokio::sync::watch;
     use hbb_common::{bail, log, ResultType};
     use std::{
         collections::HashMap,
         io,
+        sync::atomic::{AtomicUsize, Ordering},
         sync::mpsc::{channel, Sender},
         sync::{Arc, Mutex},
         thread::JoinHandle,
@@ -727,15 +1243,83 @@ pub mod clipboard_listener {
         pub static ref CLIPBOARD_LISTENER: Arc<Mutex<ClipboardListener>> = Default::default();
     }
 
+    static CLIPBOARD_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+    pub enum ClipboardEvent {
+        Changed,
+        #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+        InitialSelection,
+        Stop,
+        StopWithError(io::Error),
+    }
+
+    pub fn current_generation() -> usize {
+        CLIPBOARD_GENERATION.load(Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_ready() -> bool {
+        let listener = CLIPBOARD_LISTENER.lock().unwrap();
+        let ready = listener
+            .ready
+            .as_ref()
+            .map(|ready| *ready.borrow())
+            .unwrap_or(false);
+        ready
+            && listener
+                .handle
+                .as_ref()
+                .map(|(_, h)| !h.is_finished())
+                .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn wait_for_ready() -> ResultType<()> {
+        let Some(mut ready) = CLIPBOARD_LISTENER.lock().unwrap().ready.clone() else {
+            bail!("Clipboard listener has not started");
+        };
+        let is_ready = *ready.borrow_and_update();
+        if !is_ready {
+            ready.changed().await?;
+        }
+        Ok(())
+    }
+
     struct Handler {
-        subscribers: Arc<Mutex<HashMap<String, Sender<CallbackResult>>>>,
+        subscribers: Arc<Mutex<HashMap<String, Sender<ClipboardEvent>>>>,
+        #[cfg(target_os = "linux")]
+        ready: Option<watch::Sender<bool>>,
     }
 
     impl ClipboardHandler for Handler {
+        #[cfg(target_os = "linux")]
+        fn on_clipboard_ready(&mut self) {
+            // A restart must invalidate older snapshots, including on X11 or an empty selection.
+            CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.ready.take() {
+                if let Err(err) = tx.send(true) {
+                    log::debug!("Failed to report clipboard listener readiness: {}", err);
+                }
+            }
+        }
+
         fn on_clipboard_change(&mut self) -> CallbackResult {
+            // Empty or unsupported contents still invalidate an initial snapshot.
+            CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst);
             let sub_lock = self.subscribers.lock().unwrap();
             for tx in sub_lock.values() {
-                tx.send(CallbackResult::Next).ok();
+                tx.send(ClipboardEvent::Changed).ok();
+            }
+            CallbackResult::Next
+        }
+
+        fn on_clipboard_initial_selection(&mut self) -> CallbackResult {
+            // Only client file sync consumes this event; text initial sync is per session.
+            #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+            for tx in self.subscribers.lock().unwrap().values() {
+                if let Err(err) = tx.send(ClipboardEvent::InitialSelection) {
+                    log::debug!("Failed to notify initial clipboard selection: {}", err);
+                }
             }
             CallbackResult::Next
         }
@@ -744,11 +1328,16 @@ pub mod clipboard_listener {
             let msg = format!("Clipboard listener error: {}", error);
             let sub_lock = self.subscribers.lock().unwrap();
             for tx in sub_lock.values() {
-                tx.send(CallbackResult::StopWithError(io::Error::new(
+                tx.send(ClipboardEvent::StopWithError(io::Error::new(
                     io::ErrorKind::Other,
                     msg.clone(),
                 )))
                 .ok();
+            }
+            #[cfg(target_os = "linux")]
+            if self.ready.is_some() {
+                // Subscribers must receive the error before a failed startup stops.
+                return CallbackResult::StopWithError(error);
             }
             CallbackResult::Next
         }
@@ -756,11 +1345,13 @@ pub mod clipboard_listener {
 
     #[derive(Default)]
     pub struct ClipboardListener {
-        subscribers: Arc<Mutex<HashMap<String, Sender<CallbackResult>>>>,
+        subscribers: Arc<Mutex<HashMap<String, Sender<ClipboardEvent>>>>,
         handle: Option<(Shutdown, JoinHandle<()>)>,
+        #[cfg(target_os = "linux")]
+        ready: Option<watch::Receiver<bool>>,
     }
 
-    pub fn subscribe(name: String, tx: Sender<CallbackResult>) -> ResultType<()> {
+    pub fn subscribe(name: String, tx: Sender<ClipboardEvent>) -> ResultType<()> {
         log::info!("Subscribe clipboard listener: {}", &name);
         let mut listener_lock = CLIPBOARD_LISTENER.lock().unwrap();
         listener_lock
@@ -769,13 +1360,18 @@ pub mod clipboard_listener {
             .unwrap()
             .insert(name.clone(), tx);
 
+        cleanup_stale_listener(&mut listener_lock);
         if listener_lock.handle.is_none() {
             log::info!("Start clipboard listener thread");
+            #[cfg(target_os = "linux")]
+            let (tx_ready, rx_ready) = watch::channel(false);
             let handler = Handler {
                 subscribers: listener_lock.subscribers.clone(),
+                #[cfg(target_os = "linux")]
+                ready: Some(tx_ready),
             };
             let (tx_start_res, rx_start_res) = channel();
-            let h = start_clipbard_master_thread(handler, tx_start_res);
+            let h = start_clipboard_master_thread(handler, tx_start_res);
             let shutdown = match rx_start_res.recv() {
                 Ok((Some(s), _)) => s,
                 Ok((None, err)) => {
@@ -787,11 +1383,34 @@ pub mod clipboard_listener {
                 }
             };
             listener_lock.handle = Some((shutdown, h));
+            #[cfg(target_os = "linux")]
+            {
+                // Initial-sync tasks await backend readiness without blocking the connection loop.
+                listener_lock.ready = Some(rx_ready);
+            }
             log::info!("Clipboard listener thread started");
         }
 
         log::info!("Clipboard listener subscribed: {}", name);
         Ok(())
+    }
+
+    fn cleanup_stale_listener(listener: &mut ClipboardListener) {
+        if !listener
+            .handle
+            .as_ref()
+            .map(|(_, h)| h.is_finished())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Some((shutdown, h)) = listener.handle.take() {
+            log::warn!("Cleaning up stale clipboard listener handle");
+            if let Err(e) = h.join() {
+                log::error!("Clipboard listener thread panicked during stale cleanup: {:?}", e);
+            }
+            drop(shutdown);
+        }
     }
 
     pub fn unsubscribe(name: &str) {
@@ -800,7 +1419,7 @@ pub mod clipboard_listener {
         let is_empty = {
             let mut sub_lock = listener_lock.subscribers.lock().unwrap();
             if let Some(tx) = sub_lock.remove(name) {
-                tx.send(CallbackResult::Stop).ok();
+                tx.send(ClipboardEvent::Stop).ok();
             }
             sub_lock.is_empty()
         };
@@ -815,7 +1434,7 @@ pub mod clipboard_listener {
         log::info!("Clipboard listener unsubscribed: {}", name);
     }
 
-    fn start_clipbard_master_thread(
+    fn start_clipboard_master_thread(
         handler: impl ClipboardHandler + Send + 'static,
         tx_start_res: Sender<(Option<Shutdown>, String)>,
     ) -> JoinHandle<()> {
